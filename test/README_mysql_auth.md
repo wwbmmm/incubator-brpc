@@ -104,6 +104,7 @@ only ever sends the password encrypted under that key:
 | `PlainTcpWithoutPinnedKeyFails` | 0x04 on plain TCP without a pinned key fails before requesting a public key |
 | `PlainTcpWithMismatchedPinnedKeyFails` | a server key that differs from the pinned key is refused, no ciphertext is sent |
 | `PlainTcpWithPinnedKeySucceeds` | the matching pinned key is used, and the server recovers the password from the ciphertext |
+| `UnixSocketFullAuthSendsCleartextWithoutPin` | over a unix domain socket (a local transport) the cleartext password is sent and no pinned key is required |
 | `PinnedKeyWithTabInParamsSucceeds` | connection params containing a `\t` and the pinned key both survive the auth context unchanged |
 | `SecureTransportSendsCleartextRegardlessOfPin` | payload-only: `CachingSha2PasswordSlowPath(password, salt, pin_or_empty, is_ssl=true)` returns `password` + `'\0'` with or without a pin; no TLS socket is opened and nothing is sent |
 

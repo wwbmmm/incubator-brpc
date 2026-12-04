@@ -145,6 +145,17 @@ bool PackRequest(butil::IOBuf* buf,
     return true;
 }
 
+// Returns true when the connection cannot be intercepted on the network: a
+// TLS-wrapped socket or a unix domain socket (a local transport), matching
+// what the official MySQL client treats as a secure transport.
+bool IsSecureTransport(const Socket* socket) {
+    if (socket->is_ssl()) {
+        return true;
+    }
+    const std::string remote = butil::endpoint2str(socket->remote_side()).c_str();
+    return remote.rfind("unix:", 0) == 0;
+}
+
 ParseError HandleAuthentication(const InputResponse* msg, const Socket* socket, PipelinedInfo* pi,
                                 const char** error_desc) {
     // `*error_desc' is handed to MakeParseError(), so it must stay valid after
@@ -243,7 +254,7 @@ ParseError HandleAuthentication(const InputResponse* msg, const Socket* socket, 
             const_cast<AuthContext*>(ctx)->set_group(kCacheSha2Sent);
         } else if (!data.empty() && (uint8_t)data[0] == 0x04) {
             // perform_full_authentication.
-            if (socket->is_ssl()) {
+            if (IsSecureTransport(socket)) {
                 // Secure channel: send the cleartext password (one round trip).
                 const std::string clear = mysql::CachingSha2PasswordCleartext(password);
                 WriteMysqlAuthPacket(socket->fd(), clear, next_seq);
@@ -255,11 +266,11 @@ ParseError HandleAuthentication(const InputResponse* msg, const Socket* socket, 
                 if (server_public_key.empty()) {
                     parseCode = PARSE_ERROR_ABSOLUTELY_WRONG;
                     LOG(ERROR) << "[MYSQL PARSE] caching_sha2_password full authentication "
-                                  "over a non-TLS connection requires a pinned server public "
+                                  "over a plain TCP connection requires a pinned server public "
                                   "key; set it with "
                                   "MysqlAuthenticator::set_server_public_key()";
                     *error_desc = "Fail to authenticate with Mysql: caching_sha2_password full "
-                                  "authentication over a non-TLS connection requires a pinned "
+                                  "authentication over a plain TCP connection requires a pinned "
                                   "server public key "
                                   "(MysqlAuthenticator::set_server_public_key)";
                     goto END_OF_AUTH;

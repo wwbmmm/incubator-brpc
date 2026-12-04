@@ -32,6 +32,7 @@
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -245,6 +246,9 @@ enum class FullAuthMode {
     // Send 0x04, answer the public-key request with the attacker key; the
     // client must refuse to encrypt anything.
     kMismatchedPinnedKey,
+    // Send 0x04 on a secure transport (unix domain socket): the client must
+    // send the cleartext password without asking for a key.
+    kSecureTransport,
 };
 
 // A fake MySQL server that stops after the full-auth exchange: it lets
@@ -254,15 +258,23 @@ class FakeMysqlServer {
 public:
     // When |expected_params_command| is not empty the client is expected to
     // send it as its first command after the authentication OK, and the
-    // server answers it with OK before the first query.
+    // server answers it with OK before the first query.  A non-empty
+    // |unix_socket_path| makes the server listen on that unix domain socket
+    // instead of a loopback TCP port.
     explicit FakeMysqlServer(FullAuthMode mode,
-                            const std::string& expected_params_command = std::string())
-        : _mode(mode), _expected_params_command(expected_params_command) {}
+                            const std::string& expected_params_command = std::string(),
+                            const std::string& unix_socket_path = std::string())
+        : _mode(mode),
+          _expected_params_command(expected_params_command),
+          _unix_socket_path(unix_socket_path) {}
 
     ~FakeMysqlServer() {
         Wait();
         if (_listen_fd >= 0) {
             close(_listen_fd);
+        }
+        if (!_unix_socket_path.empty()) {
+            unlink(_unix_socket_path.c_str());
         }
     }
 
@@ -275,6 +287,28 @@ public:
     }
 
     bool Start() {
+        if (!_unix_socket_path.empty()) {
+            struct sockaddr_un addr;
+            if (_unix_socket_path.size() >= sizeof(addr.sun_path)) {
+                return false;
+            }
+            _listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (_listen_fd < 0) {
+                return false;
+            }
+            SetSocketTimeout(_listen_fd);
+            memset(&addr, 0, sizeof(addr));
+            addr.sun_family = AF_UNIX;
+            memcpy(addr.sun_path, _unix_socket_path.c_str(),
+                   _unix_socket_path.size() + 1);
+            unlink(_unix_socket_path.c_str());
+            if (bind(_listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+                listen(_listen_fd, 1) != 0) {
+                return false;
+            }
+            _thread = std::thread([this] { Serve(); });
+            return true;
+        }
         _listen_fd = socket(AF_INET, SOCK_STREAM, 0);
         if (_listen_fd < 0) {
             return false;
@@ -301,6 +335,9 @@ public:
     }
 
     int port() const { return _port; }
+
+    // The cleartext password payload the client sent on a secure transport.
+    const std::string& cleartext_password() const { return _cleartext_password; }
 
     // Whether the client asked for the server's public key.
     bool pubkey_requested() const { return _pubkey_requested; }
@@ -329,6 +366,17 @@ private:
             if (!ReadPacket(fd, &payload, &seq)) break;
             // perform_full_authentication.
             if (!WritePacket(fd, std::string("\x01\x04", 2), seq + 1)) break;
+            if (_mode == FullAuthMode::kSecureTransport) {
+                // A secure transport carries the password in the clear and
+                // needs no public key.
+                if (!ReadPacket(fd, &payload, &seq)) break;
+                _cleartext_password = payload;
+                if (!WritePacket(fd, MakeOkPayload(), seq + 1)) break;
+                if (!ReadPacket(fd, &payload, &seq)) break;
+                if (!WritePacket(fd, MakeOkPayload(), seq + 1)) break;
+                _completed = true;
+                break;
+            }
             if (_mode == FullAuthMode::kNoPinnedKey) {
                 // The client must fail instead of asking for the key.
                 _pubkey_requested = ReadPacket(fd, &payload, &seq);
@@ -374,6 +422,7 @@ private:
 
     const FullAuthMode _mode;
     const std::string _expected_params_command;
+    const std::string _unix_socket_path;
     int _listen_fd = -1;
     int _port = -1;
     std::thread _thread;
@@ -382,11 +431,21 @@ private:
     bool _completed = false;
     std::string _recovered_password;
     std::string _params_command;
+    std::string _cleartext_password;
 };
 
+std::string TcpAddress(int port) {
+    return std::string("127.0.0.1:") + std::to_string(port);
+}
+
+std::string UnixSocketPath(const char* tag) {
+    return std::string("/tmp/brpc_mysql_full_auth_") + std::to_string(getpid()) +
+           "_" + tag + ".sock";
+}
+
 // Runs one RPC over a mysql Channel.  |pinned_pem| empty means no pin.
-void RunClient(int port, const std::string& pinned_pem, const std::string& params,
-               bool* failed, std::string* error_text) {
+void RunClient(const std::string& address, const std::string& pinned_pem,
+               const std::string& params, bool* failed, std::string* error_text) {
     brpc::policy::MysqlAuthenticator auth("root", kPassword, "", params);
     if (!pinned_pem.empty()) {
         auth.set_server_public_key(pinned_pem);
@@ -397,7 +456,7 @@ void RunClient(int port, const std::string& pinned_pem, const std::string& param
     options.max_retry = 0;
     options.auth = &auth;
     brpc::Channel channel;
-    ASSERT_EQ(0, channel.Init("127.0.0.1", port, &options));
+    ASSERT_EQ(0, channel.Init(address.c_str(), &options));
     brpc::MysqlRequest request;
     ASSERT_TRUE(request.Query("select 1"));
     brpc::MysqlResponse response;
@@ -412,7 +471,7 @@ TEST(MysqlFullAuthTest, PlainTcpWithoutPinnedKeyFails) {
     ASSERT_TRUE(server.Start());
     bool failed = false;
     std::string error_text;
-    RunClient(server.port(), "", "", &failed, &error_text);
+    RunClient(TcpAddress(server.port()), "", "", &failed, &error_text);
     server.Wait();
     EXPECT_TRUE(failed) << "full auth without a pinned key must be refused";
     // The failure must tell the operator how to proceed.
@@ -429,7 +488,7 @@ TEST(MysqlFullAuthTest, PlainTcpWithMismatchedPinnedKeyFails) {
     ASSERT_TRUE(server.Start());
     bool failed = false;
     std::string error_text;
-    RunClient(server.port(), GetServerKey()->public_pem, "", &failed, &error_text);
+    RunClient(TcpAddress(server.port()), GetServerKey()->public_pem, "", &failed, &error_text);
     server.Wait();
     EXPECT_TRUE(failed) << "a server key that differs from the pinned key must be refused";
     EXPECT_NE(std::string::npos, error_text.find("does not match the pinned key")) << error_text;
@@ -440,6 +499,23 @@ TEST(MysqlFullAuthTest, PlainTcpWithMismatchedPinnedKeyFails) {
 // Connection params may contain any byte (a '\t' in particular); the pinned
 // key and the params must both survive the serialization of the auth context
 // unchanged, and the params must reach the server as the SQL they encode.
+// A unix domain socket is a local transport, so full authentication there
+// must send the password in the clear (like the official client) instead of
+// requiring a pinned key.
+TEST(MysqlFullAuthTest, UnixSocketFullAuthSendsCleartextWithoutPin) {
+    const std::string path = UnixSocketPath("uds");
+    FakeMysqlServer server(FullAuthMode::kSecureTransport, std::string(), path);
+    ASSERT_TRUE(server.Start());
+    bool failed = true;
+    std::string error_text;
+    RunClient("unix:" + path, "", "", &failed, &error_text);
+    server.Wait();
+    EXPECT_FALSE(failed) << error_text;
+    EXPECT_FALSE(server.pubkey_requested());
+    EXPECT_EQ(std::string(kPassword) + '\0', server.cleartext_password());
+    EXPECT_TRUE(server.completed());
+}
+
 TEST(MysqlFullAuthTest, PinnedKeyWithTabInParamsSucceeds) {
     ASSERT_NE(nullptr, GetServerKey());
     const std::string params = "charset=utf8&init_command=SET\t@a=1";
@@ -448,7 +524,7 @@ TEST(MysqlFullAuthTest, PinnedKeyWithTabInParamsSucceeds) {
     ASSERT_TRUE(server.Start());
     bool failed = true;
     std::string error_text;
-    RunClient(server.port(), GetServerKey()->public_pem, params, &failed, &error_text);
+    RunClient(TcpAddress(server.port()), GetServerKey()->public_pem, params, &failed, &error_text);
     server.Wait();
     EXPECT_FALSE(failed) << error_text;
     EXPECT_EQ(kPassword, server.recovered_password());
@@ -462,7 +538,7 @@ TEST(MysqlFullAuthTest, PlainTcpWithPinnedKeySucceeds) {
     ASSERT_TRUE(server.Start());
     bool failed = true;
     std::string error_text;
-    RunClient(server.port(), GetServerKey()->public_pem, "", &failed, &error_text);
+    RunClient(TcpAddress(server.port()), GetServerKey()->public_pem, "", &failed, &error_text);
     server.Wait();
     EXPECT_FALSE(failed) << error_text;
     EXPECT_TRUE(server.pubkey_requested());
